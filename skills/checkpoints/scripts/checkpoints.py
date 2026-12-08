@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 
 DEFAULT_EXCLUDES = """# AntiGem/ZCode checkpoints: never saved
+.git/
 node_modules/
 .gradle/
 .cxx/
@@ -58,12 +59,13 @@ def die(msg: str, code: int = 2) -> None:
     sys.exit(code)
 
 
-def run_git(git_dir: Path, work_tree: Path | None, args: list[str], stdin: bytes | None = None) -> subprocess.CompletedProcess:
+def run_git(git_dir: Path, work_tree: Path | None, args: list[str],
+            stdin: bytes | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
     cmd = ["git", f"--git-dir={git_dir}"]
     if work_tree is not None:
         cmd.append(f"--work-tree={work_tree}")
     cmd += args
-    return subprocess.run(cmd, input=stdin, capture_output=True)
+    return subprocess.run(cmd, input=stdin, capture_output=True, env=env)
 
 
 def store_root() -> Path:
@@ -105,10 +107,13 @@ def ensure_shadow(project: Path) -> Path:
 def snapshot(project: Path, label: str) -> None:
     project = project.resolve()
     gd = ensure_shadow(project)
-    # Reject nesting the store inside the project.
-    if str(store_root()).startswith(str(project)):
+    # Reject nesting the store inside the project (path-separator safe).
+    store = str(store_root())
+    proj = str(project).rstrip(os.sep)
+    if store == proj or store.startswith(proj + os.sep):
         die("checkpoint store lives inside the project; refusing")
-    run_git(gd, project, ["add", "-A", "--force"])
+    # No --force: honor info/exclude (and the project's own ignore rules).
+    run_git(gd, project, ["add", "-A"])
     # Unstage anything under .git of the project (paranoia).
     run_git(gd, project, ["reset", "-q", "--", ".git"])
     msg = f"checkpoint {time.strftime('%Y-%m-%d %H:%M:%S')}"
@@ -196,11 +201,54 @@ def prune(project: Path, keep: int) -> None:
     if not gd.exists():
         print(json.dumps({"ok": True, "pruned": 0}))
         return
-    # Rewrite to keep only the last `keep` commits is destructive; use reflog expire + gc instead.
+    keep = max(1, int(keep))
+    n = run_git(gd, project, ["rev-list", "--count", "HEAD"]).stdout.decode().strip()
+    count = int(n) if n.isdigit() else 0
+    if count <= keep:
+        run_git(gd, project, ["reflog", "expire", "--expire=now", "--all"])
+        run_git(gd, project, ["gc", "--prune=now", "--quiet"])
+        print(json.dumps({"ok": True, "count": count, "pruned": 0}))
+        return
+
+    # Rebuild a linear chain from the newest `keep` snapshots (same trees,
+    # messages, and dates) so older commits become unreachable for gc.
+    fmt = "%H%x1f%ct%x1f%s%x1e"
+    r = run_git(gd, project, ["log", f"--pretty=format:{fmt}", f"-n{keep}"])
+    kept = []
+    for rec in r.stdout.decode(errors="replace").split("\x1e"):
+        rec = rec.strip("\n")
+        if not rec:
+            continue
+        parts = rec.split("\x1f")
+        if len(parts) == 3:
+            kept.append(parts)
+    env = dict(os.environ)
+    parent = None
+    new_head = None
+    for sha, ctime, subject in reversed(kept):
+        cmd = ["commit-tree", f"{sha}^{{tree}}"]
+        if parent:
+            cmd += ["-p", parent]
+        env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] = f"@{ctime} +0000"
+        r = run_git(gd, project, cmd, stdin=subject.encode("utf-8"), env=env)
+        if r.returncode != 0:
+            die("prune commit-tree failed: " + r.stderr.decode(errors="replace").strip())
+        parent = r.stdout.decode().strip()
+        new_head = parent
+    br = run_git(gd, project, ["symbolic-ref", "HEAD"])
+    if br.returncode == 0 and br.stdout.strip():
+        ref = br.stdout.decode().strip()
+    else:
+        ref = "HEAD"
+    ur = run_git(gd, project, ["update-ref", ref, new_head])
+    if ur.returncode != 0:
+        die("prune update-ref failed: " + ur.stderr.decode(errors="replace").strip())
     run_git(gd, project, ["reflog", "expire", "--expire=now", "--all"])
     run_git(gd, project, ["gc", "--prune=now", "--quiet"])
     n = run_git(gd, project, ["rev-list", "--count", "HEAD"]).stdout.decode().strip()
-    print(json.dumps({"ok": True, "count": int(n) if n.isdigit() else None}))
+    after = int(n) if n.isdigit() else None
+    print(json.dumps({"ok": True, "count": after, "kept": keep,
+                      "pruned": count - after if after is not None else None}))
 
 
 def main() -> None:

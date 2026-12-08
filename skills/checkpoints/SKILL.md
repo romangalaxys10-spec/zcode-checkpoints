@@ -51,3 +51,13 @@ python3 scripts/checkpoints.py --path /path/to/project show <id> src/app.py
 
 `snapshot` and `restore --yes` print one JSON line:
 `{"ok": true, "id": "a1b2c3d", ...}`. Use that `id` in the reply.
+
+## Smart routing: ICM / Swarmstorm / Orchestra
+
+When this skill's work is more than a chat reply, follow the `route-icm-swarm` skill (llm-orchestra).
+
+First match wins: combined pipeline+parallel → ICM stages + Swarmstorm workers; sequential resumable → ICM; independent parts → Swarmstorm; multi-model roles → orchestra; trivial → in-chat. Form first on /smart, /fable, /swarm. Skip in /fast. Never invent a board or model reply.
+
+## Generative UI form
+
+Before any multi-model, multi-seat, or pipeline run, show the `gen-ui-form` skill: ListModels → `orchestra_form` (surface `generic`) → AskUserQuestion → `orchestra_config`. Skip in `/fast` and on trivial one-file tasks. Missing tools: locked split in `~/.llm-orchestra/config.json`.
